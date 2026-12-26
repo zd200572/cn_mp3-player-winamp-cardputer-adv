@@ -2,7 +2,7 @@
 
 一个支持**完整中文歌名 / 歌手 / 文件名显示**的 Winamp 复古风格 MP3 播放器，专为 **M5Stack Cardputer ADV（ES8311 音频编解码器）** 打造。
 
-![UI Mock](assets/screen.png)
+![M5Stack Cardputer ADV 实拍效果](assets/cover.jpg)
 
 > **项目来源 / Based On**
 >
