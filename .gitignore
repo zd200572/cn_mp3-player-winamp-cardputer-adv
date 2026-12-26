@@ -1,0 +1,9 @@
+.pio/
+.vscode/
+hosttest/out/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+upload_m5.bat
+push_to_github.bat
