@@ -139,12 +139,18 @@ int bri = 0;            // 0..4
 int brightness[5] = {50, 100, 150, 200, 250};
 
 // Separated playlist cursor vs active playing track
-int cursorIdx = 0;          // UI highlight cursor (Task_TFT)
+int cursorIdx = 0;           // UI highlight cursor (Task_TFT)
 volatile int playingIdx = 0; // Active/requested track index (guarded by stateMutex)
 volatile bool paused = false;
 volatile bool switchTrack = false;
 volatile bool volChanged = false;
 volatile bool pauseActionPending = false;
+volatile bool rescanRequested = false;
+volatile bool rescanInProgress = false;
+volatile int scanFoundCount = 0;
+
+static const char *INDEX_CACHE_PATH = "/.cnmp3_index.txt";
+static const char *INDEX_CACHE_MAGIC = "#CNMP3_IDX_V1";
 
 int g[14] = {0};
 int graphSpeed = 0;
@@ -154,6 +160,7 @@ int sliderPos = 0;
 TaskHandle_t handleAudioTask = NULL;
 SemaphoreHandle_t stateMutex = NULL;
 SemaphoreHandle_t prefsMutex = NULL;
+SemaphoreHandle_t listMutex = NULL;
 
 // Playback clock (guarded by stateMutex)
 unsigned long playResumeMs = 0;
@@ -310,18 +317,20 @@ static bool isSystemOrHiddenName(const char *baseName) {
 
 static unsigned long lastScanUiMs = 0;
 
-static void listFiles(fs::FS &fs, const String &dirname, uint8_t levels) {
+static void listFiles(fs::FS &fs, const String &dirname, uint8_t levels, bool showOnSplash) {
     if (fileCount >= MAX_FILES) return;
 
     File root = fs.open(dirname);
     if (!root || !root.isDirectory()) return;
 
-    unsigned long now = millis();
-    if (now - lastScanUiMs >= 150) {
-        lastScanUiMs = now;
-        char msg[48];
-        snprintf(msg, sizeof(msg), "正在扫描: 已找到 %d 首", fileCount);
-        updateSplashStatus(msg, dirname.c_str());
+    if (showOnSplash) {
+        unsigned long now = millis();
+        if (now - lastScanUiMs >= 300) {
+            lastScanUiMs = now;
+            char msg[48];
+            snprintf(msg, sizeof(msg), "正在扫描: 已找到 %d 首", fileCount);
+            updateSplashStatus(msg, dirname.c_str());
+        }
     }
 
     std::vector<String> subdirs;
@@ -353,7 +362,8 @@ static void listFiles(fs::FS &fs, const String &dirname, uint8_t levels) {
                 const char *ext = fullPath.c_str() + len - 4;
                 if (asciiEqIgnoreCase(ext, ".mp3")) {
                     audioFiles[fileCount++] = fullPath;
-                    if ((fileCount % 10 == 0) || (millis() - lastScanUiMs >= 150)) {
+                    scanFoundCount = fileCount;
+                    if (showOnSplash && (millis() - lastScanUiMs >= 300)) {
                         lastScanUiMs = millis();
                         char msg[48];
                         snprintf(msg, sizeof(msg), "正在扫描: 已找到 %d 首", fileCount);
@@ -368,7 +378,73 @@ static void listFiles(fs::FS &fs, const String &dirname, uint8_t levels) {
 
     for (const String &sub : subdirs) {
         if (fileCount >= MAX_FILES) break;
-        listFiles(fs, sub, levels - 1);
+        listFiles(fs, sub, levels - 1, showOnSplash);
+    }
+}
+
+static void saveIndexCache() {
+    File f = SD.open(INDEX_CACHE_PATH, FILE_WRITE);
+    if (!f) {
+        Serial.println("WARN: Failed to write index cache");
+        return;
+    }
+    f.println(INDEX_CACHE_MAGIC);
+    for (int i = 0; i < fileCount; i++) {
+        f.println(audioFiles[i]);
+    }
+    f.close();
+    Serial.printf("Saved %d tracks to %s\n", fileCount, INDEX_CACHE_PATH);
+}
+
+static bool loadIndexCache(int checkIdx) {
+    unsigned long t0 = millis();
+    File f = SD.open(INDEX_CACHE_PATH, FILE_READ);
+    if (!f) return false;
+
+    String header = f.readStringUntil('\n');
+    header.trim();
+    if (header != INDEX_CACHE_MAGIC) {
+        f.close();
+        return false;
+    }
+
+    fileCount = 0;
+    while (f.available() && fileCount < MAX_FILES) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (line.length() > 4 && line.startsWith("/")) {
+            audioFiles[fileCount++] = line;
+        }
+    }
+    f.close();
+    if (fileCount == 0) return false;
+
+    // Quick sanity check: verify first track and last-played track still exist
+    int probe = (checkIdx >= 0 && checkIdx < fileCount) ? checkIdx : 0;
+    if (!SD.exists(audioFiles[0].c_str()) || (probe != 0 && !SD.exists(audioFiles[probe].c_str()))) {
+        Serial.println("Index cache stale (missing file), will rescan.");
+        fileCount = 0;
+        return false;
+    }
+
+    scanFoundCount = fileCount;
+    Serial.printf("Loaded %d MP3 files from cache in %lu ms\n", fileCount, millis() - t0);
+    return true;
+}
+
+static void scanAndSaveIndex(bool showOnSplash) {
+    unsigned long scanStart = millis();
+    fileCount = 0;
+    scanFoundCount = 0;
+    lastScanUiMs = 0;
+    if (showOnSplash) {
+        updateSplashStatus("正在扫描: 已找到 0 首", "/");
+    }
+    listFiles(SD, "/", 4, showOnSplash);
+    std::sort(audioFiles, audioFiles + fileCount);
+    Serial.printf("Found %d MP3 files in %lu ms\n", fileCount, millis() - scanStart);
+    if (fileCount > 0) {
+        saveIndexCache();
     }
 }
 
@@ -394,6 +470,18 @@ static int readBatteryPercent() {
 
 void draw() {
     if (graphSpeed == 0) {
+        if (rescanInProgress) {
+            sprite.fillScreen(BLACK);
+            cjkDrawString(Font16, sprite, "正在重新扫描SD卡...", 38, 42, GREEN);
+            char msg[48];
+            snprintf(msg, sizeof(msg), "已找到 %d 首", (int)scanFoundCount);
+            int w = cjkTextWidth(Font16, msg);
+            cjkDrawString(Font16, sprite, msg, (240 - w) / 2, 74, WHITE);
+            sprite.pushSprite(0, 0);
+            graphSpeed = 1;
+            return;
+        }
+
         bool isPaused = false;
         unsigned long elapsedSec = 0;
         getClockSnapshot(isPaused, elapsedSec);
@@ -479,7 +567,7 @@ void draw() {
         sprite.setTextDatum(0);
 
         // playlist (12px CJK font)
-        {
+        if (xSemaphoreTake(listMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             int start = 0;
             if (cursorIdx >= 5) start = cursorIdx - 5;
             char dispBuf[128];
@@ -493,6 +581,7 @@ void draw() {
                 else if (i == activeTrack) color = YELLOW;
                 cjkDrawString(Font12, sprite, dispBuf, 8, 10 + (row * 12), color);
             }
+            xSemaphoreGive(listMutex);
         }
 
         sprite.setTextColor(grays[1], gray);
@@ -595,7 +684,11 @@ void Task_TFT(void *pvParameters) {
     while (1) {
         M5Cardputer.update();
 
-        if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+        if (!rescanInProgress && M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+            if (M5Cardputer.Keyboard.isKeyPressed('r')) {
+                rescanRequested = true;
+            }
+
             if (M5Cardputer.Keyboard.isKeyPressed('a')) {
                 if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                     if (!paused) {
@@ -635,13 +728,17 @@ void Task_TFT(void *pvParameters) {
             }
 
             if (M5Cardputer.Keyboard.isKeyPressed(';')) {
-                cursorIdx--;
-                if (cursorIdx < 0) cursorIdx = fileCount - 1;
+                if (fileCount > 0) {
+                    cursorIdx--;
+                    if (cursorIdx < 0) cursorIdx = fileCount - 1;
+                }
             }
 
             if (M5Cardputer.Keyboard.isKeyPressed('.')) {
-                cursorIdx++;
-                if (cursorIdx >= fileCount) cursorIdx = 0;
+                if (fileCount > 0) {
+                    cursorIdx++;
+                    if (cursorIdx >= fileCount) cursorIdx = 0;
+                }
             }
 
             if (M5Cardputer.Keyboard.isKeyPressed(KEY_ENTER)) {
@@ -664,8 +761,43 @@ void Task_TFT(void *pvParameters) {
 void Task_Audio(void *pvParameters) {
     int consecutiveFailures = 0;
     bool trackProducedAudio = false;
+    bool hasAutoRescanned = false;
 
     while (1) {
+        if (rescanRequested) {
+            rescanRequested = false;
+            rescanInProgress = true;
+
+            if (audioMp3 && audioMp3->isRunning()) audioMp3->stop();
+            if (audioId3) { delete audioId3; audioId3 = nullptr; }
+            if (audioFile) { delete audioFile; audioFile = nullptr; }
+            if (audioMp3) { delete audioMp3; audioMp3 = nullptr; }
+            if (audioOut) audioOut->stop();
+
+            if (xSemaphoreTake(listMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+                scanAndSaveIndex(false);
+                xSemaphoreGive(listMutex);
+            }
+
+            consecutiveFailures = 0;
+            trackProducedAudio = false;
+            if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+                playingIdx = 0;
+                cursorIdx = 0;
+                resetClockLocked();
+                paused = (fileCount == 0);
+                switchTrack = (fileCount > 0);
+                xSemaphoreGive(stateMutex);
+            }
+            if (fileCount > 0) {
+                savePrefLast(0);
+            } else {
+                publishMarqueeText("没有找到MP3");
+            }
+            rescanInProgress = false;
+            continue;
+        }
+
         if (volChanged) {
             uint8_t m5Volume = map(volume, 0, 21, 0, 255);
             M5Cardputer.Speaker.setVolume(m5Volume);
@@ -703,6 +835,13 @@ void Task_Audio(void *pvParameters) {
 
             trackProducedAudio = false;
             if (idxToPlay >= 0 && idxToPlay < fileCount) {
+                // If cached path disappeared (SD modified externally), auto-rebuild cache once
+                if (!SD.exists(audioFiles[idxToPlay].c_str()) && !hasAutoRescanned) {
+                    Serial.printf("Cached file missing: %s -> auto rescan\n", audioFiles[idxToPlay].c_str());
+                    hasAutoRescanned = true;
+                    rescanRequested = true;
+                    continue;
+                }
                 publishMeta(idxToPlay);  // parse tags (SD access: audio task only)
                 audioFile = new AudioFileSourceSD(audioFiles[idxToPlay].c_str());
                 audioId3 = new AudioFileSourceID3(audioFile);
@@ -792,6 +931,7 @@ void setup() {
 
     stateMutex = xSemaphoreCreateMutex();
     prefsMutex = xSemaphoreCreateMutex();
+    listMutex = xSemaphoreCreateMutex();
 
     // grayscale palette
     int co = 214;
@@ -826,11 +966,12 @@ void setup() {
         while (1) delay(1000);
     }
 
-    unsigned long scanStart = millis();
-    updateSplashStatus("正在扫描: 已找到 0 首", "/");
-    listFiles(SD, "/", 4);
-    std::sort(audioFiles, audioFiles + fileCount);
-    Serial.printf("Found %d MP3 files in %lu ms\n", fileCount, millis() - scanStart);
+    // Hold 'R' during boot to force a fresh full scan
+    M5Cardputer.update();
+    bool forceRescan = M5Cardputer.Keyboard.isKeyPressed('r');
+    if (forceRescan || !loadIndexCache(savedLast)) {
+        scanAndSaveIndex(true);
+    }
 
     if (fileCount == 0) {
         Serial.println("No MP3 files found!");

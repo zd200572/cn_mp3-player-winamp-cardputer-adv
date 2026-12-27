@@ -65,6 +65,7 @@ esptool.py --chip esp32s3 --port COM口 --baud 921600 --before default_reset --a
 | `Enter` | 播放当前高亮选中的曲目 |
 | `V` | 音量循环（5 → 10 → 15 → 20 → 5） |
 | `L` | 屏幕亮度循环（5 档） |
+| `R` | 重新扫描 SD 卡并刷新索引缓存（开机按住 `R` 可跳过缓存强制重扫） |
 
 ---
 
